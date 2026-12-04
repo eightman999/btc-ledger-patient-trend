@@ -1,6 +1,11 @@
 // Patient trend-following bot for agent-fun/btc-ledger/v1.
 // Lockstep line protocol: one JSON answer on stdout per input line.
 // Fully deterministic: no clock, no randomness, no I/O besides stdin/stdout.
+//
+// It trades rarely on purpose: the score is final BTC times one minus the
+// worst drawdown, and every trade pays a 0.3% fee, so churn is punished
+// twice. The bot only rides established up-trends and exits fast when they
+// break.
 
 "use strict";
 
@@ -13,16 +18,30 @@ const SELL_COOLDOWN_STEPS = 24;  // steps after a sell before rebuying
 const BUY_PCT = 30;
 const SELL_PCT = 100;
 
+/**
+ * Per-asset bookkeeping, tracked independently for each symbol.
+ * @typedef {Object} AssetState
+ * @property {number[]} closes        close prices seen so far, oldest first
+ * @property {boolean} positionOpen   whether a position is currently held
+ * @property {?{action: string, t: number}} pendingOrder
+ *   order decided on the previous line; fills at this line's open if it is
+ *   exactly one step later, otherwise it is rejected
+ * @property {number} entryOpen       open price where the held position filled
+ * @property {number} lastSellStep    step index of the most recent sell
+ */
+
 let firstT = null;
+/** @type {Map<string, AssetState>} */
 const assets = new Map();
 
+/** @returns {AssetState} */
 function getAsset(name) {
   let a = assets.get(name);
   if (a === undefined) {
     a = {
       closes: [],
-      held: false,
-      pending: null,       // { action, t } decided on the previous line
+      positionOpen: false,
+      pendingOrder: null,
       entryOpen: 0,
       lastSellStep: -Infinity,
     };
@@ -31,14 +50,15 @@ function getAsset(name) {
   return a;
 }
 
-function answer(line) {
+// Returns { asset, t, openN, closeN }, or null for malformed lines.
+function parseLine(line) {
   let msg;
   try {
     msg = JSON.parse(line);
   } catch (e) {
-    return { action: "hold" };
+    return null;
   }
-  if (msg === null || typeof msg !== "object") return { action: "hold" };
+  if (msg === null || typeof msg !== "object") return null;
 
   const asset = msg.asset;
   const t = msg.t;
@@ -50,13 +70,21 @@ function answer(line) {
     typeof open !== "string" ||
     typeof close !== "string"
   ) {
-    return { action: "hold" };
+    return null;
   }
   const openN = Number(open);
   const closeN = Number(close);
-  if (!Number.isFinite(openN) || !Number.isFinite(closeN)) {
-    return { action: "hold" };
-  }
+  if (!Number.isFinite(openN) || !Number.isFinite(closeN)) return null;
+  return { asset: asset, t: t, openN: openN, closeN: closeN };
+}
+
+function answer(line) {
+  const candle = parseLine(line);
+  if (candle === null) return { action: "hold" };
+  const asset = candle.asset;
+  const t = candle.t;
+  const openN = candle.openN;
+  const closeN = candle.closeN;
 
   if (firstT === null) firstT = t;
   const step = Math.round((t - firstT) / STEP_MS);
@@ -64,16 +92,16 @@ function answer(line) {
   const a = getAsset(asset);
 
   // Resolve the order pending from this asset's previous line.
-  if (a.pending !== null) {
-    if (t === a.pending.t + STEP_MS) {
-      if (a.pending.action === "buy") {
-        a.held = true;
+  if (a.pendingOrder !== null) {
+    if (t === a.pendingOrder.t + STEP_MS) {
+      if (a.pendingOrder.action === "buy") {
+        a.positionOpen = true;
         a.entryOpen = openN;
-      } else if (a.pending.action === "sell") {
-        a.held = false;
+      } else if (a.pendingOrder.action === "sell") {
+        a.positionOpen = false;
       }
     }
-    a.pending = null;
+    a.pendingOrder = null;
   }
 
   a.closes.push(closeN);
@@ -82,16 +110,16 @@ function answer(line) {
 
   const ret = closeN / a.closes[a.closes.length - 1 - RET_LOOKBACK] - 1;
 
-  if (!a.held) {
+  if (!a.positionOpen) {
     if (step - a.lastSellStep >= SELL_COOLDOWN_STEPS && ret > BUY_THRESHOLD) {
-      a.pending = { action: "buy", t: t };
+      a.pendingOrder = { action: "buy", t: t };
       return { action: "buy", pct: BUY_PCT };
     }
     return { action: "hold" };
   }
 
   if (ret < 0 || closeN < a.entryOpen * (1 - STOP_LOSS)) {
-    a.pending = { action: "sell", t: t };
+    a.pendingOrder = { action: "sell", t: t };
     a.lastSellStep = step;
     return { action: "sell", pct: SELL_PCT };
   }
